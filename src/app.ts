@@ -1,15 +1,20 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import * as z from "zod";
+import pdfParse from "pdf-parse";
 import { createAgent, initChatModel, tool } from "langchain";
 import { ProxyAgent, fetch as undiciFetch, setGlobalDispatcher } from "undici";
+import { EnvConfigBase, getEnvConfig } from "@ts-all/index";
 
-const apiKey = "";
+interface EnvConfig extends EnvConfigBase {
+    apiKey: string;
+}
+
 const proxyUrl = "http://127.0.0.1:7890";
 
-// 全局代理：拦截所有原生 fetch（包括 LangChain 内部的 Gemini API 请求）
 setGlobalDispatcher(new ProxyAgent(proxyUrl));
 console.log(`[代理] 已设置全局代理: ${proxyUrl}`);
 
-// 检查网络连通性
 async function checkNetworkConnectivity(): Promise<boolean> {
     console.log("[网络检查] 正在检查网络连通性...");
     console.log(`[网络检查] 使用代理: ${proxyUrl}`);
@@ -22,7 +27,6 @@ async function checkNetworkConnectivity(): Promise<boolean> {
             signal: AbortSignal.timeout(10000),
         });
 
-        // Google 通常会返回 200 或 301 重定向
         if (response.status < 500) {
             console.log("✅ [网络检查] Google 连通性检查成功!");
             console.log(`[网络检查] HTTP 状态码: ${response.status}`);
@@ -34,7 +38,6 @@ async function checkNetworkConnectivity(): Promise<boolean> {
     } catch (error: any) {
         console.error("❌ [网络检查] 网络连通性检查失败!");
         console.error(`[网络检查] 错误信息: ${error.message}`);
-        // 打印根本原因
         let cause = error.cause;
         while (cause) {
             console.error(`[网络检查] 原因: ${cause.message ?? cause}`);
@@ -44,11 +47,91 @@ async function checkNetworkConnectivity(): Promise<boolean> {
     }
 }
 
-// 主程序
-async function main() {
-    // 先检查网络连通性
-    const isConnected = await checkNetworkConnectivity();
+type AgentKind = "doc" | "code" | "log" | "auto";
 
+function parseCliArgs(): { agent: AgentKind; task: string } {
+    const args = process.argv.slice(2);
+    let agent: AgentKind = "auto";
+    const taskParts: string[] = [];
+
+    for (let i = 0; i < args.length; i += 1) {
+        const current = args[i];
+
+        if (current === "--agent" && args[i + 1]) {
+            const candidate = args[i + 1] as AgentKind;
+            if (candidate === "doc" || candidate === "code" || candidate === "log" || candidate === "auto") {
+                agent = candidate;
+                i += 1;
+                continue;
+            }
+            throw new Error(`不支持的 agent 类型: ${args[i + 1]}`);
+        }
+
+        if (current === "--task" && args[i + 1]) {
+            taskParts.push(args[i + 1]);
+            i += 1;
+            continue;
+        }
+
+        taskParts.push(current);
+    }
+
+    const task = taskParts.join(" ").trim();
+    if (!task) {
+        throw new Error("请提供任务文本，例如: --agent doc --task \"把 ./docs/a.pdf 转成 markdown\"");
+    }
+
+    return { agent, task };
+}
+
+function routeAgent(task: string): Exclude<AgentKind, "auto"> {
+    const lower = task.toLowerCase();
+
+    if (lower.includes("pdf") || lower.includes("markdown") || lower.includes("md") || lower.includes("文档")) {
+        return "doc";
+    }
+
+    if (lower.includes("log") || lower.includes("日志") || lower.includes("错误") || lower.includes("异常")) {
+        return "log";
+    }
+
+    return "code";
+}
+
+function textToMarkdown(content: string, sourceName: string): string {
+    const cleaned = content.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    const paragraphs = cleaned
+        .split(/\n\s*\n/g)
+        .map((block) => block.replace(/\n/g, " ").replace(/\s{2,}/g, " ").trim())
+        .filter(Boolean)
+        .map((block) => `${block}\n`)
+        .join("\n");
+
+    return `# ${sourceName}\n\n${paragraphs}`;
+}
+
+function extractAgentText(result: unknown): string {
+    if (!result || typeof result !== "object") {
+        return String(result);
+    }
+
+    const typed = result as { messages?: Array<{ content?: unknown }> };
+    const last = typed.messages?.[typed.messages.length - 1];
+    if (typeof last?.content === "string") {
+        return last.content;
+    }
+
+    return JSON.stringify(result, null, 2);
+}
+
+async function main() {
+    const apiKey = process.env.apiKey;
+    if (!apiKey) {
+        throw new Error("缺少环境变量 apiKey");
+    }
+
+    // 检查网络连通性
+    const isConnected = await checkNetworkConnectivity();
     if (!isConnected) {
         console.error("[错误] 网络不通, 程序终止");
         process.exit(1);
@@ -56,40 +139,121 @@ async function main() {
 
     console.log("\n[进程] 网络连通, 继续执行 LangChain 代理...\n");
 
-    const getWeather = tool(
-        ({ city }) => `${city} 天气总是晴朗！`,
+    const model = await initChatModel("google-genai:gemini-2.0-flash", { apiKey });
+
+    const pdfToMarkdownTool = tool(
+        async ({ pdfPath, outputMarkdownPath }) => {
+            const inputAbsolute = path.resolve(pdfPath);
+            const outputAbsolute = path.resolve(
+                outputMarkdownPath ?? `${path.join(path.dirname(inputAbsolute), path.basename(inputAbsolute, ".pdf"))}.md`,
+            );
+
+            const dataBuffer = await readFile(inputAbsolute);
+            const parsed = await pdfParse(dataBuffer);
+            const markdown = textToMarkdown(parsed.text, path.basename(inputAbsolute));
+
+            await mkdir(path.dirname(outputAbsolute), { recursive: true });
+            await writeFile(outputAbsolute, markdown, "utf8");
+
+            return `已生成 Markdown: ${outputAbsolute}`;
+        },
         {
-            name: "get_weather",
-            description: "获取指定城市的天气",
+            name: "pdf_to_markdown",
+            description: "读取 PDF 文件并生成 markdown 文件",
             schema: z.object({
-                city: z.string(),
+                pdfPath: z.string().describe("PDF 文件路径，例如 ./docs/spec.pdf"),
+                outputMarkdownPath: z.string().optional().describe("输出 md 文件路径，例如 ./docs/spec.md"),
             }),
         },
     );
 
-    console.log("[LangChain] 初始化 Google GenAI 模型...");
-    const model = await initChatModel("google-genai:gemini-2.0-flash", {
-        apiKey,
-    });
-    console.log("[LangChain] 模型初始化成功!");
+    const writeCodeTool = tool(
+        async ({ filePath, content }) => {
+            const absolute = path.resolve(filePath);
+            await mkdir(path.dirname(absolute), { recursive: true });
+            await writeFile(absolute, content, "utf8");
+            return `代码已写入: ${absolute}`;
+        },
+        {
+            name: "write_code_file",
+            description: "将生成的代码写入指定文件",
+            schema: z.object({
+                filePath: z.string().describe("目标文件路径，例如 ./src/new-module.ts"),
+                content: z.string().describe("完整代码内容"),
+            }),
+        },
+    );
 
-    console.log("[LangChain] 创建代理...");
-    const agent = createAgent({
-        model: model,
-        tools: [getWeather],
-    });
-    console.log("[LangChain] 代理创建成功!\n");
+    const summarizeLogTool = tool(
+        async ({ logPath, level = "all", maxLines = 200 }) => {
+            const absolute = path.resolve(logPath);
+            const content = await readFile(absolute, "utf8");
+            const lines = content.split(/\r?\n/).filter(Boolean);
+            const head = lines.slice(0, maxLines);
 
-    console.log("[LangChain] 开始调用代理...");
-    const result = await agent.invoke({
-        messages: [{ role: "user", content: "上海市闵行区天气如何？" }],
+            const target = level.toLowerCase();
+            const filtered =
+                target === "all"
+                    ? head
+                    : head.filter((line) => line.toLowerCase().includes(target) || line.toLowerCase().includes(`[${target}]`));
+
+            const preview = filtered.slice(0, 50).join("\n");
+            return `日志文件: ${absolute}\n总行数: ${lines.length}\n筛选级别: ${level}\n命中行数: ${filtered.length}\n\n预览:\n${preview}`;
+        },
+        {
+            name: "summarize_logs",
+            description: "读取日志并按级别筛选，返回摘要和关键片段",
+            schema: z.object({
+                logPath: z.string().describe("日志路径，例如 ./logs/app.log"),
+                level: z.enum(["all", "error", "warn", "info", "debug"]).optional(),
+                maxLines: z.number().int().positive().max(5000).optional(),
+            }),
+        },
+    );
+
+    const documentAgent = createAgent({
+        model,
+        tools: [pdfToMarkdownTool],
+        systemPrompt: "你是文档处理 Agent。遇到 PDF 转 Markdown 的任务时，必须调用工具执行。",
     });
 
-    console.log("\n[LangChain] 代理响应:");
-    console.log(result);
+    const codeAgent = createAgent({
+        model,
+        tools: [writeCodeTool],
+        systemPrompt: "你是代码 Agent。必要时调用写文件工具将代码落盘。",
+    });
+
+    const logAgent = createAgent({
+        model,
+        tools: [summarizeLogTool],
+        systemPrompt: "你是日志 Agent。优先提取错误根因、时间点和修复建议。",
+    });
+
+    const { agent, task } = parseCliArgs();
+    const chosen = agent === "auto" ? routeAgent(task) : agent;
+
+    const runner = chosen === "doc" ? documentAgent : chosen === "log" ? logAgent : codeAgent;
+
+    console.log(`[Multi-Agent] 路由到: ${chosen}`);
+    const result = await runner.invoke({
+        messages: [{ role: "user", content: task }],
+    });
+
+    console.log("\n[Agent 输出]\n");
+    console.log(extractAgentText(result));
 }
 
-// 执行主程序
+const envConf: EnvConfig = {
+    apiKey: 'GOOGLE_API_KEY',
+};
+
+const isDebug: boolean = process.env['DEBUG'] == 'true' || process.argv.includes('--debug');
+const allowEmptyEnv: boolean = process.env['ALLOW_EMPTY_ENV'] == 'true' || process.argv.includes('--allowEmptyEnv');
+
+if (isDebug) { console.info('Running with DEBUG flag...'); }
+
+getEnvConfig(envConf, allowEmptyEnv || isDebug, isDebug);
+
 main().catch((error) => {
     console.error("[致命错误]", error);
     process.exit(1);

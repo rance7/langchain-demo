@@ -1,20 +1,25 @@
 {
     "author": "Rance",
     "dependencies": {
+        "@ts-all/index": "^0.2.13",
         "langchain": "^1.3.3",
-        "undici": "^8.1.0"
+        "pdf-parse": "^1.1.1",
+        "undici": "^8.1.0",
+        "zod": "^4.1.12"
     },
     "devDependencies": {
         "@langchain/core": "^1.1.40",
         "@langchain/google-genai": "^2.1.27",
         "@types/node": "^25.6.0",
+        "@types/pdf-parse": "^1.1.5",
         "esbuild": "^0.28.0",
         "typescript": "^6.0.3"
     },
     "license": "ISC",
     "name": "langchain-demo",
     "scripts": {
-        "start": "tsc && node ./dist/app.js --debug"
+        "start": "tsc && node ./dist/app.js",
+        "debug": "tsc && node ./dist/app.js --debug"
     },
     "type": "module",
     "version": "1.0.0"
