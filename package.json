@@ -1,6 +1,8 @@
 {
     "author": "Rance",
     "dependencies": {
+        "@langchain/classic": "^1.0.31",
+        "@langchain/textsplitters": "^1.0.1",
         "@ts-all/index": "^0.2.13",
         "langchain": "^1.3.3",
         "pdf-parse": "^1.1.1",

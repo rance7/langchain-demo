@@ -1,8 +1,12 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as z from "zod";
 import pdfParse from "pdf-parse";
 import { createAgent, initChatModel, tool } from "langchain";
+import { RecursiveCharacterTextSplitter } from "@langchain/textsplitters";
+import { MemoryVectorStore } from "@langchain/classic/vectorstores/memory";
+import { GoogleGenerativeAIEmbeddings } from "@langchain/google-genai";
+import { Document } from "@langchain/core/documents";
 import { ProxyAgent, fetch as undiciFetch, setGlobalDispatcher } from "undici";
 import { EnvConfigBase, getEnvConfig } from "@ts-all/index";
 
@@ -47,7 +51,7 @@ async function checkNetworkConnectivity(): Promise<boolean> {
     }
 }
 
-type AgentKind = "doc" | "code" | "log" | "auto";
+type AgentKind = "doc" | "code" | "log" | "rag" | "auto";
 
 function parseCliArgs(): { agent: AgentKind; task: string } {
     const args = process.argv.slice(2);
@@ -59,7 +63,7 @@ function parseCliArgs(): { agent: AgentKind; task: string } {
 
         if (current === "--agent" && args[i + 1]) {
             const candidate = args[i + 1] as AgentKind;
-            if (candidate === "doc" || candidate === "code" || candidate === "log" || candidate === "auto") {
+            if (candidate === "doc" || candidate === "code" || candidate === "log" || candidate === "rag" || candidate === "auto") {
                 agent = candidate;
                 i += 1;
                 continue;
@@ -87,6 +91,16 @@ function parseCliArgs(): { agent: AgentKind; task: string } {
 function routeAgent(task: string): Exclude<AgentKind, "auto"> {
     const lower = task.toLowerCase();
 
+    if (
+        lower.includes("rag") ||
+        lower.includes("知识库") ||
+        lower.includes("检索") ||
+        lower.includes("问答") ||
+        lower.includes("向量")
+    ) {
+        return "rag";
+    }
+
     if (lower.includes("pdf") || lower.includes("markdown") || lower.includes("md") || lower.includes("文档")) {
         return "doc";
     }
@@ -96,6 +110,58 @@ function routeAgent(task: string): Exclude<AgentKind, "auto"> {
     }
 
     return "code";
+}
+
+async function collectKnowledgeFiles(sourceDir: string, allowedExtensions: Set<string>): Promise<string[]> {
+    const absolute = path.resolve(sourceDir);
+    const queue = [absolute];
+    const result: string[] = [];
+
+    while (queue.length > 0) {
+        const current = queue.pop() as string;
+        const entries = await readdir(current, { withFileTypes: true });
+
+        for (const entry of entries) {
+            const fullPath = path.join(current, entry.name);
+            if (entry.isDirectory()) {
+                queue.push(fullPath);
+                continue;
+            }
+
+            if (!entry.isFile()) {
+                continue;
+            }
+
+            const ext = path.extname(entry.name).toLowerCase();
+            if (allowedExtensions.has(ext)) {
+                result.push(fullPath);
+            }
+        }
+    }
+
+    return result;
+}
+
+async function readKnowledgeFile(filePath: string): Promise<string> {
+    const ext = path.extname(filePath).toLowerCase();
+
+    if (ext === ".pdf") {
+        const buffer = await readFile(filePath);
+        const parsed = await pdfParse(buffer);
+        return parsed.text;
+    }
+
+    const raw = await readFile(filePath, "utf8");
+    if (ext === ".json") {
+        try {
+            const parsed = JSON.parse(raw);
+            return JSON.stringify(parsed, null, 2);
+        } catch {
+            return raw;
+        }
+    }
+
+    return raw;
 }
 
 function textToMarkdown(content: string, sourceName: string): string {
@@ -211,6 +277,82 @@ async function main() {
         },
     );
 
+    const retrieveKnowledgeTool = tool(
+        async ({ sourceDir = "./docs", question, topK = 4, chunkSize = 1000, chunkOverlap = 150 }) => {
+            const absoluteDir = path.resolve(sourceDir);
+            const dirStat = await stat(absoluteDir);
+            if (!dirStat.isDirectory()) {
+                throw new Error(`知识库路径不是目录: ${absoluteDir}`);
+            }
+
+            const allowed = new Set([".md", ".txt", ".pdf", ".json"]);
+            const files = await collectKnowledgeFiles(absoluteDir, allowed);
+            if (files.length === 0) {
+                return `知识库目录 ${absoluteDir} 下未找到可读文件(.md/.txt/.pdf/.json)`;
+            }
+
+            const docs = await Promise.all(
+                files.map(async (filePath) => {
+                    const content = (await readKnowledgeFile(filePath)).trim();
+                    return {
+                        pageContent: content,
+                        metadata: {
+                            source: path.relative(process.cwd(), filePath).replace(/\\/g, "/"),
+                        },
+                    };
+                }),
+            );
+
+            const nonEmptyDocs = docs.filter((d) => d.pageContent.length > 0);
+            if (nonEmptyDocs.length === 0) {
+                return `知识库目录 ${absoluteDir} 的文件为空，无法构建检索上下文`;
+            }
+
+            const splitter = new RecursiveCharacterTextSplitter({ chunkSize, chunkOverlap });
+            const chunks = await splitter.splitDocuments(nonEmptyDocs);
+
+            const embeddings = new GoogleGenerativeAIEmbeddings({
+                apiKey,
+                model: "text-embedding-004",
+            });
+
+            const vectorStore = await MemoryVectorStore.fromDocuments(chunks, embeddings);
+            const hits = await vectorStore.similaritySearch(question, topK);
+
+            if (hits.length === 0) {
+                return "未检索到相关上下文";
+            }
+
+            const references = hits
+                .map((doc: Document, index: number) => {
+                    const source = String(doc.metadata?.source ?? "unknown");
+                    const snippet = doc.pageContent.replace(/\s+/g, " ").slice(0, 450);
+                    return `片段${index + 1} | 来源: ${source}\n${snippet}`;
+                })
+                .join("\n\n");
+
+            return [
+                `知识库目录: ${absoluteDir}`,
+                `扫描文件数: ${files.length}`,
+                `分块数: ${chunks.length}`,
+                `检索问题: ${question}`,
+                "",
+                references,
+            ].join("\n");
+        },
+        {
+            name: "retrieve_knowledge",
+            description: "从本地知识库目录检索相关片段，为问答提供上下文",
+            schema: z.object({
+                sourceDir: z.string().optional().describe("知识库目录路径，默认 ./docs"),
+                question: z.string().describe("用户问题"),
+                topK: z.number().int().positive().max(10).optional().describe("返回片段数，默认 4"),
+                chunkSize: z.number().int().positive().max(3000).optional().describe("切片大小，默认 1000"),
+                chunkOverlap: z.number().int().nonnegative().max(1000).optional().describe("切片重叠，默认 150"),
+            }),
+        },
+    );
+
     const documentAgent = createAgent({
         model,
         tools: [pdfToMarkdownTool],
@@ -229,10 +371,18 @@ async function main() {
         systemPrompt: "你是日志 Agent。优先提取错误根因、时间点和修复建议。",
     });
 
+    const ragAgent = createAgent({
+        model,
+        tools: [retrieveKnowledgeTool],
+        systemPrompt:
+            "你是 RAG Agent。处理知识库问答时必须先调用 retrieve_knowledge 工具获取上下文，再基于工具结果回答；如果上下文不足要明确说明。",
+    });
+
     const { agent, task } = parseCliArgs();
     const chosen = agent === "auto" ? routeAgent(task) : agent;
 
-    const runner = chosen === "doc" ? documentAgent : chosen === "log" ? logAgent : codeAgent;
+    const runner =
+        chosen === "doc" ? documentAgent : chosen === "log" ? logAgent : chosen === "rag" ? ragAgent : codeAgent;
 
     console.log(`[Multi-Agent] 路由到: ${chosen}`);
     const result = await runner.invoke({
