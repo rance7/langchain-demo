@@ -1,0 +1,21 @@
+{
+    "author": "Rance",
+    "dependencies": {
+        "langchain": "^1.3.3",
+        "undici": "^8.1.0"
+    },
+    "devDependencies": {
+        "@langchain/core": "^1.1.40",
+        "@langchain/google-genai": "^2.1.27",
+        "@types/node": "^25.6.0",
+        "esbuild": "^0.28.0",
+        "typescript": "^6.0.3"
+    },
+    "license": "ISC",
+    "name": "langchain-demo",
+    "scripts": {
+        "start": "tsc && node ./dist/app.js --debug"
+    },
+    "type": "module",
+    "version": "1.0.0"
+}
